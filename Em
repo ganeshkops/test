@@ -1,0 +1,34 @@
+Hi Team,
+
+As part of planning the production deployment of your six applications on AWS ECS, we would like to review the available compute options and confirm your preferred deployment approach.
+
+Since the applications are expected to run 24/7, we have outlined the three available ECS options below for your consideration.
+
+AWS ECS Deployment Options
+
+Option| Advantages| Considerations
+1. Fargate Only| Fully managed compute infrastructure, automatic capacity provisioning, minimal server administration| Pay based on the CPU and memory allocated to running tasks. Costs depend on workload sizing.
+2. Fargate + ECS Managed Instances| Flexibility to use Fargate or AWS-managed EC2 capacity for different services. AWS handles underlying instance provisioning, patching, and lifecycle management.| EC2 compute charges plus an additional management fee for Managed Instances.
+3. Fargate + Self-managed EC2 Instances| Flexibility to use Fargate or self-managed EC2 capacity. Greater infrastructure control and potential cost savings through instance utilization.| Requires ongoing EC2 instance management, OS patching, scaling, and maintenance.
+
+Pricing and Savings Plans
+
+As these applications will run continuously, EC2-based deployment options may provide cost advantages depending on resource utilization and instance sizing.
+
+AWS Savings Plans can also help reduce compute costs for steady workloads:
+
+- Fargate: Eligible for Compute Savings Plans.
+- ECS Managed Instances: Underlying EC2 compute is eligible for applicable Savings Plans; the additional management fee is charged separately.
+- Self-managed EC2: Eligible for Compute Savings Plans and EC2 Instance Savings Plans.
+
+AWS offers 1-year and 3-year Savings Plan commitments. The actual savings and estimated monthly costs will depend on application resource requirements and the selected deployment option.
+
+Confirmation Required
+
+Could you please review the above options and confirm which ECS deployment approach you would prefer for the six production applications?
+
+Additionally, please share the expected CPU, memory, number of replicas, and any specific infrastructure requirements for each application. This will help us finalize the architecture and prepare a more accurate cost estimate.
+
+Once we receive your confirmation, we can proceed with the infrastructure design and deployment planning accordingly.
+
+Thank you.
