@@ -1,0 +1,216 @@
+# Start, inspect, or stop your on-demand ECS Fargate task through API Gateway.
+# Requires PowerShell 5.1+ (or PowerShell 7+) and curl.exe/curl. No jq required.
+# Usage: .\mcp-ecs-task.ps1 start | status | stop
+param(
+    [Parameter(Position = 0)]
+    [string]$Action
+)
+
+$ErrorActionPreference = 'Stop'
+
+$ApiBase = if ($env:API_BASE) { $env:API_BASE.TrimEnd('/') } else {
+    'https://m4jc8gp7s5.execute-api.us-east-1.amazonaws.com'
+}
+$StateFile = if ($env:STATE_FILE) { $env:STATE_FILE } else {
+    Join-Path $HOME '.mcp-ecs-task-arn'
+}
+$PollInterval = if ($env:POLL_INTERVAL) { [int]$env:POLL_INTERVAL } else { 5 }
+$MaxPolls = if ($env:MAX_POLLS) { [int]$env:MAX_POLLS } else { 36 }
+
+# Use curl.exe rather than the Windows PowerShell 'curl' alias.
+$CurlCommand = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue
+if (-not $CurlCommand) {
+    $CurlCommand = Get-Command curl -CommandType Application -ErrorAction SilentlyContinue
+}
+if (-not $CurlCommand) {
+    [Console]::Error.WriteLine('Missing dependency: curl.exe/curl')
+    exit 1
+}
+
+$Curl = $CurlCommand.Source
+$CurlArgs = @('--silent', '--show-error', '--fail-with-body',
+              '--connect-timeout', '10', '--max-time', '30')
+
+# Keep TLS certificate verification enabled, but tolerate unreachable
+# certificate revocation servers on Windows (same as the Bash script).
+if ($CurlCommand.Name -ieq 'curl.exe') {
+    $CurlArgs += '--ssl-revoke-best-effort'
+}
+
+function Get-Field {
+    param($Response, [string]$Name)
+    if ($null -eq $Response) { return '' }
+    $Property = $Response.PSObject.Properties[$Name]
+    if ($null -eq $Property -or $null -eq $Property.Value) { return '' }
+    return [string]$Property.Value
+}
+
+function Invoke-Api {
+    param(
+        [Parameter(Mandatory)][string]$Endpoint,
+        [ValidateSet('GET', 'POST')][string]$Method = 'GET',
+        [string]$TaskArn = ''
+    )
+
+    $Arguments = @($script:CurlArgs)
+    if ($Method -eq 'POST') { $Arguments += @('--request', 'POST') }
+    if ($TaskArn) {
+        $Arguments += @('--get', '--data-urlencode', "taskArn=$TaskArn")
+    }
+    $Arguments += "$($script:ApiBase)$Endpoint"
+
+    $Raw = & $script:Curl @Arguments
+    $ExitCode = $LASTEXITCODE
+    $Json = ($Raw -join "`n").Trim()
+    if ($ExitCode -ne 0) {
+        throw "Request failed (curl exit code $ExitCode): $Json"
+    }
+    if (-not $Json) { throw "Empty response from $Endpoint" }
+    try {
+        return (ConvertFrom-Json -InputObject $Json -ErrorAction Stop)
+    }
+    catch {
+        throw "Invalid JSON response from $Endpoint`: $Json"
+    }
+}
+
+function Assert-NoApiError {
+    param($Response)
+    $ApiError = Get-Field $Response 'error'
+    if ($ApiError) {
+        $Details = $Response | ConvertTo-Json -Depth 20 -Compress
+        throw "API error: $ApiError`n$Details"
+    }
+}
+
+function Get-SavedTaskArn {
+    if (-not (Test-Path -LiteralPath $script:StateFile -PathType Leaf)) {
+        return ''
+    }
+    return (Get-Content -LiteralPath $script:StateFile -Raw).Trim()
+}
+
+function Get-TaskStatus {
+    param([Parameter(Mandatory)][string]$TaskArn)
+    return (Invoke-Api -Endpoint '/status' -TaskArn $TaskArn)
+}
+
+function Wait-ForRunning {
+    param([Parameter(Mandatory)][string]$TaskArn)
+
+    for ($Attempt = 1; $Attempt -le $script:MaxPolls; $Attempt++) {
+        $Body = Get-TaskStatus $TaskArn
+        Assert-NoApiError $Body
+        $State = Get-Field $Body 'status'
+        $DisplayState = if ($State) { $State } else { 'UNKNOWN' }
+        [Console]::Error.WriteLine("[$Attempt/$($script:MaxPolls)] ECS task: $DisplayState")
+
+        switch ($State) {
+            'RUNNING' {
+                $Url = Get-Field $Body 'publicUrl'
+                $PrivateIp = Get-Field $Body 'privateIp'
+                $PublicIp = Get-Field $Body 'publicIp'
+                if ($PrivateIp -or $PublicIp) {
+                    Write-Output "Task ARN:   $TaskArn"
+                    Write-Output "Private IP: $(if ($PrivateIp) { $PrivateIp } else { 'not assigned' })"
+                    Write-Output "Public IP:  $(if ($PublicIp) { $PublicIp } else { 'not assigned' })"
+                    if ($Url) {
+                        Write-Output "URL:        $Url"
+                    }
+                    elseif ($PrivateIp) {
+                        Write-Output "Private URL: http://${PrivateIp}:80 (requires VPC connectivity)"
+                    }
+                    [Console]::Error.WriteLine(
+                        'Note: RUNNING does not guarantee Nginx is ready or that your network permits HTTP.'
+                    )
+                    return
+                }
+            }
+            'STOPPED' {
+                $Reason = Get-Field $Body 'reason'
+                Remove-Item -LiteralPath $script:StateFile -Force -ErrorAction SilentlyContinue
+                throw "Task stopped before it became available: $Reason"
+            }
+        }
+        Start-Sleep -Seconds $script:PollInterval
+    }
+    throw "Timed out waiting for a RUNNING task with an IP. Task ARN saved in $($script:StateFile)"
+}
+
+function Start-Task {
+    $Previous = Get-SavedTaskArn
+    if ($Previous) {
+        $PrevBody = Get-TaskStatus $Previous
+        Assert-NoApiError $PrevBody
+        $PrevState = Get-Field $PrevBody 'status'
+        if ($PrevState -and $PrevState -ne 'STOPPED') {
+            [Console]::Error.WriteLine("Reusing previously started task: $Previous")
+            Wait-ForRunning $Previous
+            return
+        }
+    }
+
+    $Response = Invoke-Api -Endpoint '/start' -Method POST
+    Assert-NoApiError $Response
+    $Arn = Get-Field $Response 'taskArn'
+    if (-not $Arn) {
+        throw "Start response did not contain taskArn: $($Response | ConvertTo-Json -Depth 20 -Compress)"
+    }
+
+    $Parent = Split-Path -Parent $script:StateFile
+    if ($Parent -and -not (Test-Path -LiteralPath $Parent)) {
+        New-Item -ItemType Directory -Path $Parent -Force | Out-Null
+    }
+    Set-Content -LiteralPath $script:StateFile -Value $Arn -NoNewline -Encoding Ascii
+    [Console]::Error.WriteLine("Launched task: $Arn")
+    Wait-ForRunning $Arn
+}
+
+function Stop-Task {
+    $Arn = Get-SavedTaskArn
+    if (-not $Arn) {
+        throw 'No saved task ARN. Start a task with: .\mcp-ecs-task.ps1 start'
+    }
+
+    $Response = Invoke-Api -Endpoint '/stop' -Method POST -TaskArn $Arn
+    Assert-NoApiError $Response
+    [Console]::Error.WriteLine("Stop requested for: $Arn")
+
+    for ($Attempt = 1; $Attempt -le $script:MaxPolls; $Attempt++) {
+        $Body = Get-TaskStatus $Arn
+        Assert-NoApiError $Body
+        $State = Get-Field $Body 'status'
+        if ($State -eq 'STOPPED') {
+            Remove-Item -LiteralPath $script:StateFile -Force
+            Write-Output "Stopped ECS task: $Arn"
+            return
+        }
+        $DisplayState = if ($State) { $State } else { 'UNKNOWN' }
+        [Console]::Error.WriteLine("[$Attempt/$($script:MaxPolls)] Waiting for stop: $DisplayState")
+        Start-Sleep -Seconds $script:PollInterval
+    }
+    throw "Stop requested but not confirmed. ARN remains saved in $($script:StateFile)"
+}
+
+try {
+    switch ($Action) {
+        'start'  { Start-Task; break }
+        'stop'   { Stop-Task; break }
+        'status' {
+            $Arn = Get-SavedTaskArn
+            if (-not $Arn) { throw 'No saved task ARN. Start a task first.' }
+            $Response = Get-TaskStatus $Arn
+            Assert-NoApiError $Response
+            $Response | ConvertTo-Json -Depth 20
+            break
+        }
+        default {
+            [Console]::Error.WriteLine('Usage: .\mcp-ecs-task.ps1 {start|status|stop}')
+            exit 2
+        }
+    }
+}
+catch {
+    [Console]::Error.WriteLine("Error: $($_.Exception.Message)")
+    exit 1
+}
