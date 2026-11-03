@@ -1,0 +1,591 @@
+
+# ECS Fargate task controller + optional SSM/SSH tunnel
+# PowerShell 5.1+ on Windows, or PowerShell 7+
+# Usage: .\mcp-ecs-task.ps1 start|status|tunnel|stop
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet('start', 'status', 'tunnel', 'stop')]
+    [string]$Action,
+
+    [string]$Cluster = '',
+    [string]$Container = '',
+    [string]$Region = '',
+    [string]$RemoteHost = '',
+    [ValidateRange(1, 65535)][int]$RemotePort = 22,
+    [ValidateRange(1, 65535)][int]$LocalPort = 2222,
+    [string]$SshUser = 'dev',
+    [string]$SshKey = '',
+    [switch]$NoSsh
+)
+
+$ErrorActionPreference = 'Stop'
+
+$ApiBase = if ($env:API_BASE) {
+    $env:API_BASE.TrimEnd('/')
+} else {
+    'https://m4jc8gp7s5.execute-api.us-east-1.amazonaws.com'
+}
+
+$StateFile = if ($env:STATE_FILE) {
+    $env:STATE_FILE
+} else {
+    Join-Path $HOME '.mcp-ecs-task-arn'
+}
+
+$PollInterval = if ($env:POLL_INTERVAL) {
+    [int]$env:POLL_INTERVAL
+} else { 5 }
+
+$MaxPolls = if ($env:MAX_POLLS) {
+    [int]$env:MAX_POLLS
+} else { 36 }
+
+if ($PollInterval -lt 1 -or $MaxPolls -lt 1) {
+    throw 'POLL_INTERVAL and MAX_POLLS must be positive integers.'
+}
+
+# Use curl.exe instead of Windows PowerShell curl alias.
+$CurlInfo = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue
+
+if (-not $CurlInfo) {
+    $CurlInfo = Get-Command curl -CommandType Application -ErrorAction SilentlyContinue
+}
+
+if (-not $CurlInfo) {
+    throw 'curl.exe is required.'
+}
+
+$CurlExe = $CurlInfo.Source
+
+$CurlArgs = @(
+    '--silent',
+    '--show-error',
+    '--fail-with-body',
+    '--connect-timeout', '10',
+    '--max-time', '30'
+)
+
+# Keep TLS verification enabled.
+if ($env:OS -eq 'Windows_NT' -and $CurlInfo.Name -ieq 'curl.exe') {
+    $CurlArgs += '--ssl-revoke-best-effort'
+}
+
+function Get-Value {
+    param($Object, [string]$Name)
+
+    if ($null -eq $Object) { return '' }
+
+    $Prop = $Object.PSObject.Properties[$Name]
+
+    if ($null -eq $Prop -or $null -eq $Prop.Value) {
+        return ''
+    }
+
+    return [string]$Prop.Value
+}
+
+function Invoke-Api {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [ValidateSet('GET', 'POST')][string]$Method = 'GET',
+        [string]$TaskArn = ''
+    )
+
+    $ArgsList = @($script:CurlArgs)
+
+    if ($Method -eq 'POST') {
+        $ArgsList += @('--request', 'POST')
+    }
+
+    if ($TaskArn) {
+        # Put taskArn into query string while preserving POST.
+        $ArgsList += @(
+            '--get',
+            '--data-urlencode',
+            "taskArn=$TaskArn"
+        )
+    }
+
+    $ArgsList += "$($script:ApiBase)$Path"
+
+    $Lines = & $script:CurlExe @ArgsList
+    $Code = $LASTEXITCODE
+    $Text = ($Lines -join "`n").Trim()
+
+    if ($Code -ne 0) {
+        throw "API request failed (curl exit $Code): $Text"
+    }
+
+    if (-not $Text) {
+        throw "Empty API response from $Path"
+    }
+
+    try {
+        $Result = ConvertFrom-Json -InputObject $Text -ErrorAction Stop
+    }
+    catch {
+        throw "Invalid API JSON from ${Path}: $Text"
+    }
+
+    $ApiError = Get-Value $Result 'error'
+
+    if ($ApiError) {
+        throw "API error: $ApiError ($Text)"
+    }
+
+    return $Result
+}
+
+function Read-TaskArn {
+    if (-not (Test-Path -LiteralPath $script:StateFile -PathType Leaf)) {
+        return ''
+    }
+
+    $Contents = Get-Content -LiteralPath $script:StateFile -Raw
+
+    if ([string]::IsNullOrWhiteSpace($Contents)) {
+        return ''
+    }
+
+    return $Contents.Trim()
+}
+
+function Get-TaskInfo {
+    param([Parameter(Mandatory)][string]$Arn)
+
+    return (Invoke-Api -Path '/status' -TaskArn $Arn)
+}
+
+function Wait-UntilRunning {
+    param([Parameter(Mandatory)][string]$Arn)
+
+    for ($N = 1; $N -le $script:MaxPolls; $N++) {
+        $Info = Get-TaskInfo $Arn
+        $State = Get-Value $Info 'status'
+
+        if (-not $State) { $State = 'UNKNOWN' }
+
+        Write-Host "[$N/$($script:MaxPolls)] ECS task: $State"
+
+        if ($State -eq 'STOPPED') {
+            Remove-Item -LiteralPath $script:StateFile `
+                -Force -ErrorAction SilentlyContinue
+
+            throw "Task stopped: $(Get-Value $Info 'reason')"
+        }
+
+        if ($State -eq 'RUNNING') {
+            $PrivateIp = Get-Value $Info 'privateIp'
+            $PublicIp = Get-Value $Info 'publicIp'
+            $PublicUrl = Get-Value $Info 'publicUrl'
+
+            if ($PrivateIp -or $PublicIp) {
+                Write-Host "Task ARN:   $Arn"
+
+                Write-Host "Private IP: $(if ($PrivateIp) { $PrivateIp } else { 'not assigned' })"
+                Write-Host "Public IP:  $(if ($PublicIp) { $PublicIp } else { 'not assigned' })"
+
+                if ($PublicUrl) {
+                    Write-Host "URL:        $PublicUrl"
+                }
+                elseif ($PrivateIp) {
+                    Write-Host "Private URL: http://${PrivateIp}:80 (VPC access required)"
+                }
+
+                Write-Host 'Note: RUNNING does not guarantee that SSH/Nginx is ready.'
+                return
+            }
+        }
+
+        if ($N -lt $script:MaxPolls) {
+            Start-Sleep -Seconds $script:PollInterval
+        }
+    }
+
+    throw "Timed out; saved ARN remains at $($script:StateFile)"
+}
+
+function Start-Task {
+    $Arn = Read-TaskArn
+
+    if ($Arn) {
+        $Info = Get-TaskInfo $Arn
+        $State = Get-Value $Info 'status'
+
+        if ($State -and $State -ne 'STOPPED') {
+            Write-Host "Reusing task: $Arn"
+            Wait-UntilRunning $Arn
+            return
+        }
+    }
+
+    $Result = Invoke-Api -Path '/start' -Method POST
+    $Arn = Get-Value $Result 'taskArn'
+
+    if (-not $Arn) {
+        throw 'Start response did not include taskArn.'
+    }
+
+    $Dir = Split-Path -Parent $script:StateFile
+
+    if ($Dir -and -not (Test-Path -LiteralPath $Dir)) {
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    }
+
+    Set-Content -LiteralPath $script:StateFile `
+        -Value $Arn -NoNewline -Encoding Ascii
+
+    Write-Host "Launched task: $Arn"
+    Wait-UntilRunning $Arn
+}
+
+function Stop-Task {
+    $Arn = Read-TaskArn
+
+    if (-not $Arn) {
+        throw 'No saved task ARN. Run start first.'
+    }
+
+    $null = Invoke-Api -Path '/stop' -Method POST -TaskArn $Arn
+
+    Write-Host "Stop requested for: $Arn"
+
+    for ($N = 1; $N -le $script:MaxPolls; $N++) {
+        $Info = Get-TaskInfo $Arn
+        $State = Get-Value $Info 'status'
+
+        if ($State -eq 'STOPPED') {
+            Remove-Item -LiteralPath $script:StateFile -Force
+            Write-Host "Stopped task: $Arn"
+            return
+        }
+
+        if (-not $State) { $State = 'UNKNOWN' }
+
+        Write-Host "[$N/$($script:MaxPolls)] Waiting for stop: $State"
+
+        if ($N -lt $script:MaxPolls) {
+            Start-Sleep -Seconds $script:PollInterval
+        }
+    }
+
+    throw "Stop not yet confirmed; ARN remains in $($script:StateFile)"
+}
+
+# Check whether a local TCP port is accepting connections.
+function Test-LocalPort {
+    param([int]$Port)
+
+    $Client = New-Object System.Net.Sockets.TcpClient
+
+    try {
+        $Async = $Client.BeginConnect(
+            '127.0.0.1', $Port, $null, $null
+        )
+
+        if (-not $Async.AsyncWaitHandle.WaitOne(500)) {
+            return $false
+        }
+
+        $Client.EndConnect($Async)
+        return $true
+    }
+    catch {
+        return $false
+    }
+    finally {
+        $Client.Dispose()
+    }
+}
+
+function Open-Tunnel {
+    $Arn = Read-TaskArn
+
+    if (-not $Arn) {
+        throw 'No saved task ARN. Run start first.'
+    }
+
+    # Retrieve status and private IP from API Gateway.
+    $Info = Get-TaskInfo $Arn
+    $State = Get-Value $Info 'status'
+
+    if ($State -ne 'RUNNING') {
+        throw "Task is not RUNNING (status: $State)."
+    }
+
+    $PrivateIp = Get-Value $Info 'privateIp'
+
+    $HostName = if ($RemoteHost) {
+        $RemoteHost
+    } else {
+        $PrivateIp
+    }
+
+    if (-not $HostName) {
+        throw 'No private IP returned by API. Specify -RemoteHost explicitly.'
+    }
+
+    # Extract region, cluster name, and task ID from task ARN.
+    $Match = [regex]::Match(
+        $Arn,
+        '^arn:[^:]+:ecs:(?<region>[^:]+):[^:]+:task/(?:(?<cluster>[^/]+)/)?(?<id>[^/]+)$'
+    )
+
+    if (-not $Match.Success) {
+        throw "Unexpected task ARN format: $Arn"
+    }
+
+    $TaskId = $Match.Groups['id'].Value
+
+    $RegionName = if ($Region) {
+        $Region
+    } else {
+        $Match.Groups['region'].Value
+    }
+
+    $ClusterName = if ($Cluster) {
+        $Cluster
+    } else {
+        $Match.Groups['cluster'].Value
+    }
+
+    if (-not $ClusterName) {
+        $ClusterName = $env:ECS_CLUSTER
+    }
+
+    if (-not $ClusterName) {
+        throw 'Cluster not in ARN; use -Cluster YOUR_CLUSTER_NAME.'
+    }
+
+    # Check AWS CLI and Session Manager plugin.
+    $Aws = Get-Command aws.exe -CommandType Application -ErrorAction SilentlyContinue
+
+    if (-not $Aws) {
+        $Aws = Get-Command aws -CommandType Application -ErrorAction SilentlyContinue
+    }
+
+    if (-not $Aws) {
+        throw 'AWS CLI not found in PATH.'
+    }
+
+    if (-not (Get-Command session-manager-plugin -ErrorAction SilentlyContinue)) {
+        throw 'AWS Session Manager plugin not found in PATH.'
+    }
+
+    $AwsExe = $Aws.Source
+
+    # Describe task to retrieve container runtime ID.
+    $Raw = & $AwsExe ecs describe-tasks `
+        --cluster $ClusterName `
+        --tasks $Arn `
+        --region $RegionName `
+        --output json
+
+    if ($LASTEXITCODE -ne 0) {
+        throw 'aws ecs describe-tasks failed.'
+    }
+
+    $Describe = ($Raw -join "`n") | ConvertFrom-Json
+    $Task = @($Describe.tasks) | Select-Object -First 1
+
+    if (-not $Task) {
+        throw "ECS task not found in cluster '$ClusterName'."
+    }
+
+    if ($Task.enableExecuteCommand -ne $true) {
+        throw 'ECS Exec is disabled for this task; enable it when launching.'
+    }
+
+    # Select container by name, or use the first container.
+    $TaskContainer = if ($Container) {
+        @($Task.containers | Where-Object {
+            $_.name -eq $Container
+        }) | Select-Object -First 1
+    }
+    else {
+        @($Task.containers) | Select-Object -First 1
+    }
+
+    if (-not $TaskContainer) {
+        throw "Container '$Container' not found."
+    }
+
+    $RuntimeId = [string]$TaskContainer.runtimeId
+
+    if (-not $RuntimeId) {
+        throw 'Container runtimeId is missing.'
+    }
+
+    # Check ECS Exec managed agent status.
+    $Agent = @($TaskContainer.managedAgents | Where-Object {
+        $_.name -eq 'ExecuteCommandAgent'
+    }) | Select-Object -First 1
+
+    if ($Agent -and $Agent.lastStatus -ne 'RUNNING') {
+        throw "ExecuteCommandAgent is not RUNNING ($($Agent.lastStatus))."
+    }
+
+    # Construct ECS SSM target.
+    $Target = "ecs:$($ClusterName)_$($TaskId)_$($RuntimeId)"
+
+    # Forward task private IP port 22 to local port 2222.
+    $Params = "host=$HostName,portNumber=$RemotePort,localPortNumber=$LocalPort"
+
+    $SsmArgs = @(
+        'ssm',
+        'start-session',
+        '--target', $Target,
+        '--document-name', 'AWS-StartPortForwardingSessionToRemoteHost',
+        '--parameters', $Params,
+        '--region', $RegionName
+    )
+
+    Write-Host "Task ARN: $Arn"
+    Write-Host "Container: $($TaskContainer.name)"
+    Write-Host "Private IP: $PrivateIp"
+    Write-Host "SSM target: $Target"
+    Write-Host "Forward: 127.0.0.1:${LocalPort} -> ${HostName}:${RemotePort}"
+
+    if (Test-LocalPort $LocalPort) {
+        throw "Local port $LocalPort is already in use."
+    }
+
+    # Tunnel only, without automatically starting SSH.
+    if ($NoSsh) {
+        Write-Host 'Tunnel-only mode. Leave this window open; Ctrl+C to close.'
+
+        & $AwsExe @SsmArgs
+
+        if ($LASTEXITCODE -ne 0) {
+            throw "SSM session failed (exit $LASTEXITCODE)."
+        }
+
+        return
+    }
+
+    # Validate SSH client and key.
+    $Ssh = Get-Command ssh.exe -CommandType Application -ErrorAction SilentlyContinue
+
+    if (-not $Ssh) {
+        $Ssh = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue
+    }
+
+    if (-not $Ssh) {
+        throw 'OpenSSH client (ssh.exe) not found.'
+    }
+
+    $Key = if ($SshKey) {
+        $SshKey
+    } else {
+        Join-Path (Join-Path $HOME '.ssh') 'ecs_poc'
+    }
+
+    if (-not (Test-Path -LiteralPath $Key -PathType Leaf)) {
+        throw "SSH key missing: $Key (override using -SshKey)."
+    }
+
+    # Start SSM in a separate process because start-session is blocking.
+    $SsmProcess = $null
+
+    try {
+        Write-Host 'Starting SSM tunnel...'
+
+        $SsmProcess = Start-Process `
+            -FilePath $AwsExe `
+            -ArgumentList $SsmArgs `
+            -PassThru
+
+        # Wait for local forwarded port to become available.
+        $Ready = $false
+
+        for ($N = 1; $N -le 30; $N++) {
+            if (Test-LocalPort $LocalPort) {
+                $Ready = $true
+                break
+            }
+
+            $SsmProcess.Refresh()
+
+            if ($SsmProcess.HasExited) {
+                throw 'SSM exited before tunnel opened.'
+            }
+
+            Start-Sleep -Seconds 1
+        }
+
+        if (-not $Ready) {
+            throw 'SSM tunnel did not open within 30 seconds.'
+        }
+
+        # Connect to container through the forwarded port.
+        Write-Host "SSH connecting to ${SshUser}@127.0.0.1:$LocalPort"
+
+        & $Ssh.Source `
+            -i $Key `
+            -p $LocalPort `
+            "${SshUser}@127.0.0.1"
+
+        if ($LASTEXITCODE -ne 0) {
+            throw "SSH exited with code $LASTEXITCODE."
+        }
+    }
+    finally {
+        # Close SSM after SSH ends or fails.
+        if ($SsmProcess) {
+            $SsmProcess.Refresh()
+
+            if (-not $SsmProcess.HasExited) {
+                if ($env:OS -eq 'Windows_NT') {
+                    # /T also terminates child processes.
+                    & taskkill.exe /PID $SsmProcess.Id /T /F 2>$null | Out-Null
+                }
+                else {
+                    Stop-Process -Id $SsmProcess.Id `
+                        -Force -ErrorAction SilentlyContinue
+                }
+            }
+
+            $SsmProcess.Dispose()
+        }
+    }
+}
+
+# Main entry point.
+try {
+    switch ($Action) {
+        'start' {
+            Start-Task
+            break
+        }
+
+        'status' {
+            $Arn = Read-TaskArn
+
+            if (-not $Arn) {
+                throw 'No saved task ARN. Run start first.'
+            }
+
+            Get-TaskInfo $Arn | ConvertTo-Json -Depth 20
+            break
+        }
+
+        'tunnel' {
+            Open-Tunnel
+            break
+        }
+
+        'stop' {
+            Stop-Task
+            break
+        }
+
+        default {
+            Write-Host 'Usage: .\mcp-ecs-task.ps1 {start|status|tunnel|stop}'
+            exit 2
+        }
+    }
+}
+catch {
+    [Console]::Error.WriteLine("Error: $($_.Exception.Message)")
+    exit 1
+}
