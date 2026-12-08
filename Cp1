@@ -1,0 +1,63 @@
+import boto3
+import os
+import logging
+from urllib.parse import unquote_plus
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+s3 = boto3.client("s3")
+
+DEST_BUCKET = os.environ["DEST_BUCKET"]
+SOURCE_PREFIX = os.environ.get("SOURCE_PREFIX", "incoming/")
+DEST_PREFIX = os.environ.get("DEST_PREFIX", "processed/")
+
+
+def lambda_handler(event, context):
+
+    copied = 0
+
+    for record in event["Records"]:
+
+        source_bucket = record["s3"]["bucket"]["name"]
+
+        source_key = unquote_plus(
+            record["s3"]["object"]["key"]
+        )
+
+        if not source_key.startswith(SOURCE_PREFIX):
+            continue
+
+        if source_key.endswith("/"):
+            continue
+
+        relative_path = source_key[len(SOURCE_PREFIX):]
+        destination_key = DEST_PREFIX + relative_path
+
+        try:
+            s3.copy(
+                {
+                    "Bucket": source_bucket,
+                    "Key": source_key
+                },
+                DEST_BUCKET,
+                destination_key
+            )
+
+            copied += 1
+
+            logger.info(
+                "Copied s3://%s/%s to s3://%s/%s",
+                source_bucket,
+                source_key,
+                DEST_BUCKET,
+                destination_key
+            )
+
+        except Exception:
+            logger.exception(
+                "Failed to copy %s", source_key
+            )
+            raise
+
+    return {"copied_files": copied}
