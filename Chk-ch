@@ -1,0 +1,143 @@
+apiVersion: clickhouse-keeper.altinity.com/v1
+kind: ClickHouseKeeperInstallation
+metadata:
+  name: tm3-keeper
+  namespace: clickhouse
+spec:
+  configuration:
+    clusters:
+      - name: keeper
+        layout:
+          replicasCount: 3
+
+  defaults:
+    templates:
+      podTemplate: keeper-pod
+      dataVolumeClaimTemplate: keeper-data
+
+  templates:
+    podTemplates:
+      - name: keeper-pod
+        metadata:
+          labels:
+            app: clickhouse-keeper
+        spec:
+          topologySpreadConstraints:
+            - maxSkew: 1
+              minDomains: 3
+              topologyKey: topology.kubernetes.io/zone
+              whenUnsatisfiable: DoNotSchedule
+              labelSelector:
+                matchLabels:
+                  app: clickhouse-keeper
+          securityContext:
+            fsGroup: 101
+          containers:
+            - name: clickhouse-keeper
+              image: altinity/clickhouse-keeper:26.3.77.10001.altinitystable
+              resources:
+                requests:
+                  cpu: 250m
+                  memory: 512Mi
+                limits:
+                  memory: 1Gi
+
+    volumeClaimTemplates:
+      - name: keeper-data
+        reclaimPolicy: Retain
+        spec:
+          storageClassName: gp3-database
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 10Gi
+
+
+
+
+
+
+
+apiVersion: clickhouse.altinity.com/v1
+kind: ClickHouseInstallation
+metadata:
+  name: tm3-clickhouse
+  namespace: clickhouse
+spec:
+  configuration:
+    zookeeper:
+      keeper:
+        name: tm3-keeper
+
+    settings:
+      timezone: UTC
+
+    users:
+      langfuse/password:
+        valueFrom:
+          secretKeyRef:
+            name: clickhouse-credentials
+            key: password
+      langfuse/networks/ip:
+        - REPLACE_WITH_VPC_CIDR
+        - 127.0.0.1
+      langfuse/grants/query:
+        - "GRANT ALL ON default.*"
+        - "GRANT CLUSTER ON *.*"
+        - "GRANT READ ON REMOTE"
+        - "GRANT SELECT ON system.parts"
+        - "GRANT SELECT ON system.mutations"
+        - "GRANT SELECT ON system.tables"
+        - "GRANT SELECT ON system.processes"
+        - "GRANT SELECT ON system.query_log*"
+        - "GRANT SELECT ON system.clusters"
+
+    clusters:
+      - name: default
+        secret:
+          auto: "true"
+        layout:
+          shardsCount: 1
+          replicasCount: 2
+
+  defaults:
+    templates:
+      podTemplate: clickhouse-pod
+      dataVolumeClaimTemplate: clickhouse-data
+
+  templates:
+    podTemplates:
+      - name: clickhouse-pod
+        metadata:
+          labels:
+            app: clickhouse-server
+        spec:
+          topologySpreadConstraints:
+            - maxSkew: 1
+              minDomains: 2
+              topologyKey: topology.kubernetes.io/zone
+              whenUnsatisfiable: DoNotSchedule
+              labelSelector:
+                matchLabels:
+                  app: clickhouse-server
+          containers:
+            - name: clickhouse
+              image: altinity/clickhouse-server:26.3.77.10001.altinitystable
+              resources:
+                requests:
+                  cpu: "2"
+                  memory: 4Gi
+                limits:
+                  memory: 8Gi
+
+    volumeClaimTemplates:
+      - name: clickhouse-data
+        reclaimPolicy: Retain
+        spec:
+          storageClassName: gp3-database
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 100Gi
