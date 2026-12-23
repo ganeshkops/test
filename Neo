@@ -1,0 +1,179 @@
+neo4j:
+  name: tm3-neo4j
+  edition: community
+  minimumClusterSize: 1
+  passwordFromSecret: neo4j-credentials
+
+  resources:
+    requests:
+      cpu: "1"
+      memory: 4Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+
+config:
+  server.memory.heap.initial_size: "1G"
+  server.memory.heap.max_size: "1G"
+  server.memory.pagecache.size: "1G"
+
+volumes:
+  data:
+    mode: dynamic
+    dynamic:
+      storageClassName: gp3-database
+      accessModes:
+        - ReadWriteOnce
+      requests:
+        storage: 100Gi
+
+services:
+  neo4j:
+    enabled: false
+
+logInitialPassword: false
+
+
+helm upgrade --install tm3-neo4j \
+  neo4j/neo4j \
+  --version 2026.11.0 \
+  -n neo4j \
+  -f neo4j-values.yaml
+
+
+
+
+langfuse:
+  serviceAccount:
+    create: false
+    name: langfuse
+
+  nextauth:
+    url: http://localhost:3000
+
+  features:
+    telemetryEnabled: false
+
+  gateway:
+    enabled: false
+
+  web:
+    replicas: 2
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+      limits:
+        memory: 4Gi
+
+    startupProbe:
+      enabled: true
+
+    pdb:
+      create: true
+      minAvailable: 1
+
+    pod:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: web
+
+  worker:
+    replicas: 2
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+      limits:
+        memory: 4Gi
+
+    startupProbe:
+      enabled: true
+
+    pdb:
+      create: true
+      minAvailable: 1
+
+    pod:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/component: worker
+
+  ingress:
+    enabled: false
+
+postgresql:
+  deploy: false
+  host: tm3-postgres-rw.postgresql.svc.cluster.local
+  port: 5432
+  auth:
+    username: langfuse
+    database: langfuse
+    existingSecret: langfuse-postgres
+    secretKeys:
+      userPasswordKey: password
+
+redis:
+  deploy: false
+
+  auth:
+    username: default
+    existingSecret: langfuse-valkey
+    existingSecretPasswordKey: password
+
+  sentinel:
+    enabled: true
+    masterName: langfuse-master
+    nodes: "valkey-sentinel.valkey-langfuse.svc.cluster.local:26379"
+    existingSecret: langfuse-sentinel
+    existingSecretPasswordKey: password
+
+clickhouse:
+  deploy: false
+  host: clickhouse-tm3-clickhouse.clickhouse.svc.cluster.local
+  httpPort: 8123
+  nativePort: 9000
+  database: default
+
+  auth:
+    username: langfuse
+    existingSecret: langfuse-clickhouse
+    existingSecretKey: password
+
+  cluster:
+    enabled: true
+
+s3:
+  deploy: false
+  bucket: tm3-staging-langfuse
+  region: us-east-1
+  endpoint: https://s3.us-east-1.amazonaws.com
+  forcePathStyle: false
+
+  eventUpload:
+    prefix: events/
+
+  mediaUpload:
+    prefix: media/
+
+  batchExport:
+    prefix: exports/
+
+
+helm template langfuse langfuse/langfuse \
+--version 2.4.1 \
+-n langfuse \
+-f langfuse-values.yaml
+
+helm upgrade --install langfuse langfuse/langfuse \
+--version 2.4.1 \
+-n langfuse \
+-f langfuse-values.yaml
