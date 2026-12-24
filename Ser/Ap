@@ -168,3 +168,25 @@ spec:
                 - "import socket; socket.create_connection(('127.0.0.1',8100),2).close()"
             periodSeconds: 10
             timeoutSeconds: 3
+
+
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-service-ingress
+  namespace: aihub
+spec:
+  podSelector:
+    matchLabels:
+      app: api-service
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              access-api-service: "true"
+      ports:
+        - protocol: TCP
+          port: 8100
