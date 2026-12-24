@@ -208,3 +208,39 @@ kubectl exec -n aihub deployment/orchestration -- \
 kubectl exec -n aihub deployment/api-service -- \
   python -c "import socket; socket.create_connection(('orchestration',8101),5).close(); print('Connected')"
 
+
+kubectl exec -i -n aihub deployment/orchestration -- python - <<'PY'
+import json
+import urllib.request
+import urllib.error
+from aihub_orchestration.settings import Settings
+
+s = Settings()
+
+payload = {
+    "model": s.model_roles["reasoning"].model,
+    "max_tokens": 100,
+    "messages": [
+        {"role": "user", "content": "Reply with Hello AI Hub"}
+    ]
+}
+
+req = urllib.request.Request(
+    s.litellm_url.rstrip("/") + "/v1/messages",
+    data=json.dumps(payload).encode(),
+    headers={
+        "x-api-key": s.litellm_key.get_secret_value(),
+        "anthropic-version": "2023-06-01",
+        "Content-Type": "application/json"
+    },
+    method="POST"
+)
+
+try:
+    with urllib.request.urlopen(req, timeout=120) as r:
+        print("HTTP Status:", r.status)
+        print(json.dumps(json.load(r), indent=2))
+except urllib.error.HTTPError as e:
+    print("HTTP Status:", e.code)
+    print(e.read().decode())
+PY
