@@ -244,3 +244,45 @@ except urllib.error.HTTPError as e:
     print("HTTP Status:", e.code)
     print(e.read().decode())
 PY
+
+
+
+
+
+
+
+
+
+kubectl exec -i -n aihub deployment/orchestration -- python - <<'PY'
+import json
+import urllib.request
+import urllib.error
+from aihub_orchestration.settings import Settings
+
+s = Settings()
+
+payload = {
+    "model": s.model_roles["reasoning"].model,
+    "messages": [
+        {"role": "user", "content": "Say Hello"}
+    ]
+}
+
+req = urllib.request.Request(
+    s.litellm_url.rstrip("/") + "/v1/chat/completions",
+    data=json.dumps(payload).encode(),
+    headers={
+        "Authorization": "Bearer " + s.litellm_key.get_secret_value(),
+        "Content-Type": "application/json"
+    },
+    method="POST"
+)
+
+try:
+    with urllib.request.urlopen(req, timeout=120) as r:
+        print("HTTP Status:", r.status)
+        print(r.read().decode())
+except urllib.error.HTTPError as e:
+    print("HTTP Status:", e.code)
+    print(e.read().decode())
+PY
