@@ -1,0 +1,97 @@
+monolith:
+  enabled: true
+
+masterKey:
+  secretName: litellm-master-key-secret
+  secretKey: master-key
+
+database:
+  writer:
+    host: tm3-postgres-rw.postgresql.svc.cluster.local
+    port: 5432
+    dbname: litellm
+    sslMode: require
+    passwordSecret:
+      name: litellm-writer-secret
+      usernameKey: username
+      passwordKey: password
+
+redis:
+  host: valkey.valkey-litellm.svc.cluster.local
+  port: 6379
+  cluster: false
+  passwordSecret:
+    name: litellm-redis
+    passwordKey: password
+
+gateway:
+  replicaCount: 2
+  numWorkers: 1
+
+  hpa:
+    enabled: false
+
+  keda:
+    enabled: false
+
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+
+  podLabels:
+    workload: litellm-proxy
+
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          workload: litellm-proxy
+
+  envSecrets:
+    - litellm-env
+
+  service:
+    type: ClusterIP
+    port: 4000
+
+  config:
+    proxy_config:
+      model_list: []
+
+      general_settings:
+        store_model_in_db: true
+
+      router_settings:
+        routing_strategy: simple-shuffle
+
+      litellm_settings:
+        cache: false
+
+migrationJob:
+  enabled: true
+
+ingress:
+  enabled: false
+
+
+helm template litellm \
+oci://ghcr.io/berriai/litellm/chart/litellm \
+--version 1.115.0 \
+-n litellm -f litellm-values.yaml
+
+helm upgrade --install litellm \
+oci://ghcr.io/berriai/litellm/chart/litellm \
+--version 1.115.0 \
+-n litellm \
+-f litellm-values.yaml \
+--wait --timeout 20m
