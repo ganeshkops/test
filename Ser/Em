@@ -1,0 +1,59 @@
+Hi Team,
+
+The AI Hub staging environment has been deployed on AWS EKS. The application ingress configurations have been set up using a shared internal Application Load Balancer (ALB).
+
+Please find the environment details below.
+
+1. Application Access Details
+
+Application| URL
+AI Hub API Service| http://api-service.aihub.internal
+API Health Check| http://api-service.aihub.internal/health
+LiteLLM| http://litellm.aihub.internal/ui
+Langfuse| http://langfuse.aihub.internal
+Qdrant Dashboard| http://qdrant.aihub.internal/dashboard
+Neo4j Browser| http://neo4j.aihub.internal/browser/
+
+All applications are intended to be accessible through the corporate network or VPN.
+
+Corporate DNS configuration and external accessibility validation are currently pending.
+
+2. Authentication and Credentials
+
+- LiteLLM: API keys and administrative credentials will be shared separately through an approved secure channel.
+- Langfuse: Users can create an account using their corporate email address if registration is enabled.
+- Qdrant: API key details will be shared separately with authorized users.
+- Neo4j: Database credentials will be shared separately with authorized users.
+
+HTTPS configuration is pending. Please use the HTTP endpoints only for connectivity and health checks until TLS is configured.
+
+3. Internal Microservices
+
+The following services are deployed and accessible internally within the Kubernetes cluster:
+
+Service| Internal Endpoint
+API Service| http://api-service.aihub.svc.cluster.local:8100
+Orchestration| http://orchestration.aihub.svc.cluster.local:8101
+MCP Tools| http://mcp-tools.aihub.svc.cluster.local:8102/mcp
+LiteLLM| http://litellm-litellm.litellm.svc.cluster.local:4000
+
+Orchestration and MCP Tools are not directly exposed outside the Kubernetes cluster.
+
+4. Deployment and Validation Status
+
+- API Service, Orchestration and MCP Tools have been deployed.
+- API Service health check has been successfully validated.
+- MCP Tools connectivity to Databricks has been validated.
+- Orchestration connectivity to LiteLLM has been validated.
+- Claude model inference and end-to-end workflow validation are pending.
+- Ingestion service deployment is pending application development readiness.
+- Corporate DNS and SSL/TLS configuration are pending.
+
+5. Next Steps
+
+Requesting the development team to validate application functionality, inter-service communication, Claude connectivity, Databricks query execution and end-to-end AI Hub workflows once access is available.
+
+Please report any application-level issues, configuration changes or additional infrastructure requirements identified during testing.
+
+Thanks,
+Anil Chowdary
